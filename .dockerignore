@@ -1,0 +1,7 @@
+node_modules
+dist
+chart
+.git
+.github
+docs
+*.log
