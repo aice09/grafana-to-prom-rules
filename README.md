@@ -49,7 +49,7 @@ CI publishes images to `ghcr.io/aice09/grafana-to-prom-rules`, tagged `latest`, 
 ## Helm
 
 ```sh
-helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.2.0
+helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.3.0
 # or from a checkout:
 helm install g2p ./chart --set ingress.enabled=true --set ingress.host=g2p.example.com
 ```
@@ -57,6 +57,26 @@ helm install g2p ./chart --set ingress.enabled=true --set ingress.host=g2p.examp
 See [chart/values.yaml](chart/values.yaml) for the image, service, ingress and resources settings.
 
 > The server sends requests to whatever Grafana URL a user enters. Turn on the admin account (below), or put authentication in front of it, before exposing it beyond a trusted network.
+
+### HTTPS without an ingress
+
+The app can serve HTTPS itself (env `TLS_CERT_FILE` / `TLS_KEY_FILE`; it reloads the files every hour, so renewed certificates are picked up). With Helm, for example on a MetalLB LoadBalancer IP signed by your own cert-manager CA:
+
+```yaml
+service:
+  type: LoadBalancer
+  port: 443
+  externalTrafficPolicy: Local          # keeps the client IP for the login throttle
+  annotations: { metallb.io/loadBalancerIPs: 10.0.0.10 }
+tls:
+  enabled: true
+  certificate:
+    issuerRef: { kind: ClusterIssuer, name: my-ca }
+    ipAddresses: [10.0.0.10]
+extraCaConfigMap: my-root-ca            # key ca.crt: trust Grafana certificates signed by a private CA
+```
+
+Use `tls.existingSecret` instead of `tls.certificate` to bring your own `kubernetes.io/tls` Secret. If you put an ingress in front of a TLS-enabled app, tell the ingress controller that the backend speaks HTTPS.
 
 ## Admin account and GitHub integration
 
@@ -77,7 +97,7 @@ Both are off by default and set only at install time. Nothing is configured insi
 ```sh
 kubectl create secret generic g2p-admin --from-literal=admin-password='…'
 kubectl create secret generic g2p-github --from-literal=github-token='…'
-helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.2.0 \
+helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.3.0 \
   --set admin.enabled=true,admin.existingSecret=g2p-admin \
   --set github.enabled=true,github.repo=my-org/monitoring,github.path=prometheus/rules,github.existingSecret=g2p-github
 ```

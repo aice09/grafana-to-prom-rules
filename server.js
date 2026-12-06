@@ -2,7 +2,7 @@
 // Optional: an admin login gating the whole API, and (admin only) committing generated YAML to GitHub.
 // Credentials only pass through in request bodies or come from env; they are never logged or stored.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto"
-import { createReadStream, existsSync, statSync } from "node:fs"
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs"
 import http from "node:http"
 import https from "node:https"
 import path from "node:path"
@@ -33,7 +33,9 @@ export function loadConfig(env = process.env) {
   }
   // Session key derives from the password: stateless across replicas, and a password change logs everyone out.
   const key = admin && createHash("sha256").update(`g2p-session:${admin.username}:${admin.password}`).digest()
-  return { port: Number(env.PORT ?? 8080), admin, github, key, trustProxy: on(env.TRUST_PROXY) }
+  const tls = env.TLS_CERT_FILE || env.TLS_KEY_FILE ? { cert: env.TLS_CERT_FILE, key: env.TLS_KEY_FILE } : null
+  if (tls && !(tls.cert && tls.key)) throw new Error("TLS needs both TLS_CERT_FILE and TLS_KEY_FILE")
+  return { port: Number(env.PORT ?? 8080), admin, github, key, trustProxy: on(env.TRUST_PROXY), tls }
 }
 
 const sha = (s) => createHash("sha256").update(String(s)).digest()
@@ -211,8 +213,10 @@ function serveStatic(req, res) {
   createReadStream(file).pipe(res)
 }
 
+const readTls = (tls) => ({ cert: readFileSync(tls.cert), key: readFileSync(tls.key) })
+
 export function createServer(cfg) {
-  return http.createServer(async (req, res) => {
+  const handler = async (req, res) => {
     try {
       const route = `${req.method} ${req.url}`
       if (req.url === "/healthz") return res.end("ok")
@@ -240,13 +244,20 @@ export function createServer(cfg) {
     } catch (e) {
       send(res, e.status ?? 500, { error: e.status ? e.message : "internal error" })
     }
-  })
+  }
+  if (!cfg.tls) return http.createServer(handler)
+  const server = https.createServer(readTls(cfg.tls), handler)
+  // cert-manager renews the mounted Secret in place; pick up the new files without a restart.
+  setInterval(() => {
+    try { server.setSecureContext(readTls(cfg.tls)) } catch (e) { console.error(`TLS reload failed: ${e.message}`) }
+  }, 3600_000).unref()
+  return server
 }
 
 if (import.meta.main) {
   let cfg
   try { cfg = loadConfig() } catch (e) { console.error(`config error: ${e.message}`); process.exit(1) }
   createServer(cfg).listen(cfg.port, () =>
-    console.log(`listening on :${cfg.port} (admin ${cfg.admin ? "on" : "off"}, github ${cfg.github ? `on: ${cfg.github.repo}` : "off"})`),
+    console.log(`listening on ${cfg.tls ? "https" : "http"} :${cfg.port} (admin ${cfg.admin ? "on" : "off"}, github ${cfg.github ? `on: ${cfg.github.repo}` : "off"})`),
   )
 }

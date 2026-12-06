@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import http from "node:http"
+import https from "node:https"
 import type { AddressInfo } from "node:net"
 import { after, before, test } from "node:test"
 import { checkLogin, clientIp, createServer, loadConfig, makeSession, safeFilename, validSession } from "../server.js"
@@ -32,6 +33,21 @@ test("client IP for throttling: socket by default, last X-Forwarded-For only beh
   assert.equal(clientIp(loadConfig({}), req), "10.1.1.1")
   assert.equal(clientIp(loadConfig({ TRUST_PROXY: "true" }), req), "10.0.0.9")
   assert.equal(clientIp(loadConfig({ TRUST_PROXY: "true" }), { headers: {}, socket: { remoteAddress: "10.1.1.1" } }), "10.1.1.1")
+})
+
+test("TLS: both files required; serves https with them", async () => {
+  assert.throws(() => loadConfig({ TLS_CERT_FILE: "/x" }), /both/)
+  const dir = new URL("./fixtures/", import.meta.url).pathname
+  const srv = createServer(loadConfig({ TLS_CERT_FILE: dir + "tls.crt", TLS_KEY_FILE: dir + "tls.key" }))
+  await new Promise<void>((r) => srv.listen(0, r))
+  const port = (srv.address() as AddressInfo).port
+  const body = await new Promise<string>((resolve, reject) =>
+    https.get({ host: "127.0.0.1", port, path: "/healthz", rejectUnauthorized: false }, (res) => {
+      let d = ""
+      res.on("data", (c) => (d += c)).on("end", () => resolve(d))
+    }).on("error", reject))
+  srv.close()
+  assert.equal(body, "ok")
 })
 
 // Fake GitHub contents API: remembers files, checks the token.

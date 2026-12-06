@@ -23,5 +23,5 @@ spec:
             backend:
               service:
                 name: {{ .Release.Name }}
-                port: { name: http }
+                port: { name: {{ ternary "https" "http" .Values.tls.enabled }} }
 {{- end }}

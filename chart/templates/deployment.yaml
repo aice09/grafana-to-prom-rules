@@ -27,6 +27,13 @@ spec:
           ports:
             - { name: http, containerPort: 8080 }
           env:
+            {{- if .Values.tls.enabled }}
+            - { name: TLS_CERT_FILE, value: /tls/tls.crt }
+            - { name: TLS_KEY_FILE, value: /tls/tls.key }
+            {{- end }}
+            {{- if .Values.extraCaConfigMap }}
+            - { name: NODE_EXTRA_CA_CERTS, value: /extra-ca/ca.crt }
+            {{- end }}
             - { name: TRUST_PROXY, value: {{ or .Values.trustProxy .Values.ingress.enabled | quote }} }
             {{- if .Values.admin.enabled }}
             - { name: ADMIN_ENABLED, value: "true" }
@@ -46,14 +53,34 @@ spec:
                 secretKeyRef: { name: {{ .Values.github.existingSecret | default .Release.Name }}, key: github-token }
             {{- end }}
           readinessProbe:
-            httpGet: { path: /healthz, port: http }
+            httpGet: { path: /healthz, port: http, scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }} }
           livenessProbe:
-            httpGet: { path: /healthz, port: http }
+            httpGet: { path: /healthz, port: http, scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }} }
+          {{- if or .Values.tls.enabled .Values.extraCaConfigMap }}
+          volumeMounts:
+            {{- if .Values.tls.enabled }}
+            - { name: tls, mountPath: /tls, readOnly: true }
+            {{- end }}
+            {{- if .Values.extraCaConfigMap }}
+            - { name: extra-ca, mountPath: /extra-ca, readOnly: true }
+            {{- end }}
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
           resources: {{- toYaml .Values.resources | nindent 12 }}
+      {{- if or .Values.tls.enabled .Values.extraCaConfigMap }}
+      volumes:
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret: { secretName: {{ .Values.tls.existingSecret | default (printf "%s-tls" .Release.Name) }} }
+        {{- end }}
+        {{- if .Values.extraCaConfigMap }}
+        - name: extra-ca
+          configMap: { name: {{ .Values.extraCaConfigMap }} }
+        {{- end }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
       {{- end }}

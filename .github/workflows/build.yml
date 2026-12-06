@@ -22,7 +22,8 @@ jobs:
           for args in "" \
             "--set admin.enabled=true,admin.password=p" \
             "--set admin.enabled=true,admin.password=p,github.enabled=true,github.repo=o/r,github.token=x,ingress.enabled=true" \
-            "--set admin.enabled=true,admin.existingSecret=a,github.enabled=true,github.repo=o/r,github.existingSecret=g,trustProxy=true"; do
+            "--set admin.enabled=true,admin.existingSecret=a,github.enabled=true,github.repo=o/r,github.existingSecret=g,trustProxy=true" \
+            "--set tls.enabled=true,tls.existingSecret=t,service.type=LoadBalancer,service.port=443,service.externalTrafficPolicy=Local,extraCaConfigMap=ca"; do
             helm template t chart $args | ./kubeconform -strict -summary -
           done
           ! helm template t chart --set github.enabled=true,github.repo=o/r,github.token=x 2>/dev/null

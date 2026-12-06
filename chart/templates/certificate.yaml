@@ -1,0 +1,21 @@
+{{- if and .Values.tls.enabled (not .Values.tls.existingSecret) }}
+{{- if not .Values.tls.certificate.issuerRef.name }}
+{{- fail "tls.enabled needs tls.existingSecret or tls.certificate.issuerRef.name (cert-manager)" }}
+{{- end }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ .Release.Name }}
+  labels: {{- include "g2p.labels" . | nindent 4 }}
+spec:
+  secretName: {{ .Release.Name }}-tls
+  issuerRef: {{- toYaml .Values.tls.certificate.issuerRef | nindent 4 }}
+  commonName: {{ first (concat .Values.tls.certificate.dnsNames .Values.tls.certificate.ipAddresses) | default .Release.Name | quote }}
+  {{- with .Values.tls.certificate.dnsNames }}
+  dnsNames: {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.tls.certificate.ipAddresses }}
+  ipAddresses: {{- toYaml . | nindent 4 }}
+  {{- end }}
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+{{- end }}

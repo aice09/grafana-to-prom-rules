@@ -29,7 +29,21 @@ github:
 
 service:
   type: ClusterIP
-  port: 80
+  port: 80                     # use 443 with tls.enabled
+  annotations: {}              # e.g. metallb.io/loadBalancerIPs: 10.0.0.10
+  externalTrafficPolicy: ""    # LoadBalancer only; Local keeps the client IP for the login throttle
+
+# Serve HTTPS from the app itself (for LoadBalancer exposure without an ingress).
+tls:
+  enabled: false
+  existingSecret: ""           # kubernetes.io/tls Secret; otherwise cert-manager issues one:
+  certificate:
+    issuerRef: {}              # e.g. { kind: ClusterIssuer, name: my-ca }
+    dnsNames: []
+    ipAddresses: []
+
+# ConfigMap with key ca.crt to trust in addition to the public CAs (e.g. a private CA that signed Grafana's cert).
+extraCaConfigMap: ""
 
 ingress:
   enabled: false
