@@ -49,7 +49,7 @@ CI publishes images to `ghcr.io/aice09/grafana-to-prom-rules`, tagged `latest`, 
 ## Helm
 
 ```sh
-helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.3.0
+helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.4.0
 # or from a checkout:
 helm install g2p ./chart --set ingress.enabled=true --set ingress.host=g2p.example.com
 ```
@@ -97,12 +97,39 @@ Both are off by default and set only at install time. Nothing is configured insi
 ```sh
 kubectl create secret generic g2p-admin --from-literal=admin-password='…'
 kubectl create secret generic g2p-github --from-literal=github-token='…'
-helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.3.0 \
+helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.4.0 \
   --set admin.enabled=true,admin.existingSecret=g2p-admin \
   --set github.enabled=true,github.repo=my-org/monitoring,github.path=prometheus/rules,github.existingSecret=g2p-github
 ```
 
 **Push to GitHub** commits the generated YAML directly to the configured branch. It creates the file, or updates it if it already exists. The commit message is `Update <path> from grafana-to-prom-rules`. Argo CD or Flux can then pick the file up. The token never reaches the browser.
+
+### Sign in with GitHub
+
+The admin can also sign in with a GitHub account. Only the usernames you list are let in, and password sign-in keeps working as a fallback.
+
+1. In GitHub, go to **Settings → Developer settings → OAuth Apps → New OAuth App**. For an organization, use the organization's settings instead.
+   - **Homepage URL:** the app's URL, e.g. `https://g2p.example.com`
+   - **Authorization callback URL:** `https://g2p.example.com/api/auth/github/callback`
+
+   GitHub never contacts this URL itself; only your browser follows it. A LAN address works.
+2. Copy the client ID and generate a client secret.
+3. Install with:
+   ```sh
+   helm upgrade g2p … --set githubLogin.enabled=true,githubLogin.clientId=Iv1.abc,githubLogin.publicUrl=https://g2p.example.com \
+     --set 'githubLogin.allowedUsers={octocat}' --set githubLogin.existingSecret=g2p-github-login   # Secret key: github-client-secret
+   ```
+
+| Helm value | Env var |
+|---|---|
+| `githubLogin.enabled` | `GITHUB_LOGIN_ENABLED` (requires the admin account) |
+| `githubLogin.clientId` | `GITHUB_LOGIN_CLIENT_ID` |
+| `githubLogin.clientSecret` / `githubLogin.existingSecret` | `GITHUB_LOGIN_CLIENT_SECRET` |
+| `githubLogin.allowedUsers` | `GITHUB_LOGIN_ALLOWED_USERS` (comma-separated, case-insensitive) |
+| `githubLogin.publicUrl` | `PUBLIC_URL` (builds the callback URL) |
+| `githubLogin.githubUrl` / `github.apiUrl` | `GITHUB_URL` / `GITHUB_API_URL` (for GitHub Enterprise Server) |
+
+The app asks GitHub for no scopes, only the public profile, and uses the profile only to read the username. A one-time `state` cookie protects the redirect.
 
 Sign-in sessions last 12 hours in an HttpOnly, SameSite=Strict cookie. Changing the admin password signs everyone out. After 5 failed sign-ins, the client IP is blocked for a minute. The limit is counted per pod. Behind a reverse proxy, the client IP comes from `X-Forwarded-For`. That is automatic with `ingress.enabled`; set `trustProxy: true` (env `TRUST_PROXY`) for any other proxy. Otherwise every user shares the proxy's address, and failed attempts by anyone can lock out the admin.
 

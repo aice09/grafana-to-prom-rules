@@ -17,13 +17,24 @@ admin:
   password: ""           # required when enabled, unless existingSecret is set
   existingSecret: ""     # Secret with key "admin-password" (keeps the password out of values)
 
+# "Sign in with GitHub" for the admin, limited to allowedUsers. Requires admin.enabled; password sign-in stays.
+# Create a GitHub OAuth App with callback URL <publicUrl>/api/auth/github/callback.
+githubLogin:
+  enabled: false
+  clientId: ""
+  clientSecret: ""             # or existingSecret with key "github-client-secret"
+  existingSecret: ""
+  allowedUsers: []             # GitHub usernames, e.g. [octocat]
+  publicUrl: ""                # how browsers reach the app, e.g. https://g2p.example.com
+  githubUrl: https://github.com          # change for GitHub Enterprise Server (its API URL is github.apiUrl)
+
 # Commit generated YAML to a GitHub repo ("Push to GitHub" button). Requires admin.enabled.
 github:
   enabled: false
   repo: ""               # owner/name
   branch: main
   path: rules            # directory in the repo; files are named after the rule group
-  apiUrl: https://api.github.com   # change for GitHub Enterprise Server
+  apiUrl: https://api.github.com   # change for GitHub Enterprise Server; also used by githubLogin
   token: ""              # fine-grained token with Contents: read & write on the repo
   existingSecret: ""     # Secret with key "github-token"
 

@@ -1,7 +1,7 @@
 // Serves the built UI from ./dist and proxies one call to Grafana (browsers can't call it directly: CORS).
 // Optional: an admin login gating the whole API, and (admin only) committing generated YAML to GitHub.
 // Credentials only pass through in request bodies or come from env; they are never logged or stored.
-import { createHash, createHmac, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { createReadStream, existsSync, readFileSync, statSync } from "node:fs"
 import http from "node:http"
 import https from "node:https"
@@ -31,11 +31,28 @@ export function loadConfig(env = process.env) {
       token: env.GITHUB_TOKEN,
     }
   }
+  let githubLogin = null
+  if (on(env.GITHUB_LOGIN_ENABLED)) {
+    if (!admin) throw new Error("GITHUB_LOGIN_ENABLED needs ADMIN_ENABLED")
+    if (!env.GITHUB_LOGIN_CLIENT_ID || !env.GITHUB_LOGIN_CLIENT_SECRET) throw new Error("GITHUB_LOGIN_ENABLED needs GITHUB_LOGIN_CLIENT_ID and GITHUB_LOGIN_CLIENT_SECRET")
+    const allowed = (env.GITHUB_LOGIN_ALLOWED_USERS ?? "").split(",").map((u) => u.trim().toLowerCase()).filter(Boolean)
+    if (!allowed.length) throw new Error("GITHUB_LOGIN_ENABLED needs GITHUB_LOGIN_ALLOWED_USERS")
+    let publicUrl
+    try { publicUrl = new URL(env.PUBLIC_URL) } catch { throw new Error("GITHUB_LOGIN_ENABLED needs PUBLIC_URL, e.g. https://g2p.example.com") }
+    githubLogin = {
+      clientId: env.GITHUB_LOGIN_CLIENT_ID,
+      clientSecret: env.GITHUB_LOGIN_CLIENT_SECRET,
+      allowed,
+      redirectUri: new URL("/api/auth/github/callback", publicUrl).href,
+      web: (env.GITHUB_URL || "https://github.com").replace(/\/+$/, ""),
+      api: (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, ""),
+    }
+  }
   // Session key derives from the password: stateless across replicas, and a password change logs everyone out.
   const key = admin && createHash("sha256").update(`g2p-session:${admin.username}:${admin.password}`).digest()
   const tls = env.TLS_CERT_FILE || env.TLS_KEY_FILE ? { cert: env.TLS_CERT_FILE, key: env.TLS_KEY_FILE } : null
   if (tls && !(tls.cert && tls.key)) throw new Error("TLS needs both TLS_CERT_FILE and TLS_KEY_FILE")
-  return { port: Number(env.PORT ?? 8080), admin, github, key, trustProxy: on(env.TRUST_PROXY), tls }
+  return { port: Number(env.PORT ?? 8080), admin, github, githubLogin, key, trustProxy: on(env.TRUST_PROXY), tls }
 }
 
 const sha = (s) => createHash("sha256").update(String(s)).digest()
@@ -177,6 +194,57 @@ export function clientIp(cfg, req) {
   return xff || req.socket.remoteAddress
 }
 
+// GitHub OAuth: an alternative way for the admin to sign in, limited to the allowed GitHub usernames.
+const STATE_COOKIE = "g2p_oauth_state"
+const redirect = (res, to, cookies = []) => res.writeHead(302, { Location: to, "Set-Cookie": cookies }).end()
+const loginError = (res, msg) =>
+  redirect(res, `/?login_error=${encodeURIComponent(msg)}`, [`${STATE_COOKIE}=; Path=/api/auth/github; HttpOnly; Max-Age=0`])
+
+function secureFlag(req) {
+  return req.headers["x-forwarded-proto"] === "https" || req.socket.encrypted ? "; Secure" : ""
+}
+
+function sessionCookie(cfg, req) {
+  return `${COOKIE}=${makeSession(cfg)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL / 1000}${secureFlag(req)}`
+}
+
+function startGithubLogin(cfg, req, res) {
+  const gl = cfg.githubLogin
+  const state = randomBytes(24).toString("base64url")
+  const url = new URL(`${gl.web}/login/oauth/authorize`)
+  url.search = new URLSearchParams({ client_id: gl.clientId, redirect_uri: gl.redirectUri, state, allow_signup: "false" }).toString()
+  // Lax, not Strict: the browser must send it on the top-level redirect back from GitHub.
+  redirect(res, url.href, [`${STATE_COOKIE}=${state}; Path=/api/auth/github; HttpOnly; SameSite=Lax; Max-Age=600${secureFlag(req)}`])
+}
+
+export async function finishGithubLogin(cfg, req, res) {
+  const gl = cfg.githubLogin
+  const q = new URL(req.url, "http://x").searchParams
+  if (q.get("error")) return loginError(res, `GitHub: ${q.get("error_description") || q.get("error")}`)
+  const want = Buffer.from(cookie(req, STATE_COOKIE) ?? "")
+  const got = Buffer.from(q.get("state") ?? "")
+  if (!want.length || want.length !== got.length || !timingSafeEqual(want, got)) return loginError(res, "GitHub sign-in expired, try again")
+  try {
+    const tok = await fetch(`${gl.web}/login/oauth/access_token`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json", "User-Agent": "grafana-to-prom-rules" },
+      body: JSON.stringify({ client_id: gl.clientId, client_secret: gl.clientSecret, code: q.get("code"), redirect_uri: gl.redirectUri }),
+      signal: AbortSignal.timeout(15000),
+    }).then((r) => r.json())
+    if (!tok.access_token) return loginError(res, `GitHub: ${tok.error_description || tok.error || "no access token"}`)
+    const user = await fetch(`${gl.api}/user`, {
+      headers: { Authorization: `Bearer ${tok.access_token}`, Accept: "application/vnd.github+json", "User-Agent": "grafana-to-prom-rules" },
+      signal: AbortSignal.timeout(15000),
+    }).then((r) => r.json())
+    if (!user.login || !gl.allowed.includes(String(user.login).toLowerCase()))
+      return loginError(res, `GitHub user ${user.login ?? "?"} is not allowed to sign in`)
+    console.log(`github sign-in: ${user.login}`)
+    redirect(res, "/", [sessionCookie(cfg, req), `${STATE_COOKIE}=; Path=/api/auth/github; HttpOnly; Max-Age=0`])
+  } catch (e) {
+    loginError(res, `GitHub sign-in failed: ${e.message}`)
+  }
+}
+
 async function handleLogin(cfg, req, res) {
   const ip = clientIp(cfg, req)
   if (throttled(ip)) return send(res, 429, { error: "too many attempts, wait a minute" })
@@ -186,8 +254,7 @@ async function handleLogin(cfg, req, res) {
     return send(res, 401, { error: "wrong username or password" })
   }
   failures.delete(ip)
-  const secure = req.headers["x-forwarded-proto"] === "https" || req.socket.encrypted ? "; Secure" : ""
-  res.setHeader("Set-Cookie", `${COOKIE}=${makeSession(cfg)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL / 1000}${secure}`)
+  res.setHeader("Set-Cookie", sessionCookie(cfg, req))
   send(res, 200, { ok: true })
 }
 
@@ -226,10 +293,13 @@ export function createServer(cfg) {
       if (route === "GET /api/config")
         return send(res, 200, {
           adminEnabled: !!cfg.admin,
+          githubLogin: !!cfg.githubLogin,
           authenticated: authed,
           github: cfg.github && authed ? { repo: cfg.github.repo, branch: cfg.github.branch, path: cfg.github.dir } : null,
         })
       if (route === "POST /api/login" && cfg.admin) return await handleLogin(cfg, req, res)
+      if (cfg.githubLogin && req.method === "GET" && req.url === "/api/auth/github") return startGithubLogin(cfg, req, res)
+      if (cfg.githubLogin && req.method === "GET" && req.url.startsWith("/api/auth/github/callback?")) return await finishGithubLogin(cfg, req, res)
       if (route === "POST /api/logout") {
         res.setHeader("Set-Cookie", `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`)
         return send(res, 200, { ok: true })
@@ -258,6 +328,8 @@ if (import.meta.main) {
   let cfg
   try { cfg = loadConfig() } catch (e) { console.error(`config error: ${e.message}`); process.exit(1) }
   createServer(cfg).listen(cfg.port, () =>
-    console.log(`listening on ${cfg.tls ? "https" : "http"} :${cfg.port} (admin ${cfg.admin ? "on" : "off"}, github ${cfg.github ? `on: ${cfg.github.repo}` : "off"})`),
+    console.log(
+      `listening on ${cfg.tls ? "https" : "http"} :${cfg.port} (admin ${cfg.admin ? "on" : "off"}, github login ${cfg.githubLogin ? "on" : "off"}, github push ${cfg.github ? `on: ${cfg.github.repo}` : "off"})`,
+    ),
   )
 }

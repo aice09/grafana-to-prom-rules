@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { CheckIcon, ClipboardIcon, DownloadIcon, FileCodeIcon, GitBranchIcon, Loader2Icon, LogOutIcon, PlugIcon } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
+import { Button, buttonVariants } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
@@ -28,7 +28,7 @@ function Field({ id, label, ...props }: { id: string; label: string } & React.Co
   )
 }
 
-type Config = { adminEnabled: boolean; authenticated: boolean; github: { repo: string; branch: string; path: string } | null }
+type Config = { adminEnabled: boolean; githubLogin: boolean; authenticated: boolean; github: { repo: string; branch: string; path: string } | null }
 
 async function postJson(url: string, body: unknown) {
   const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
@@ -37,11 +37,22 @@ async function postJson(url: string, body: unknown) {
   return data
 }
 
-function Login({ onDone }: { onDone: () => void }) {
+// lucide dropped brand icons; this is the GitHub mark.
+const GitHubMark = () => (
+  <svg viewBox="0 0 16 16" aria-hidden="true" className="size-4 fill-current">
+    <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" />
+  </svg>
+)
+
+function Login({ onDone, github }: { onDone: () => void; github: boolean }) {
   const [username, setUsername] = useState("admin")
   const [password, setPassword] = useState("")
-  const [error, setError] = useState("")
+  // A failed GitHub sign-in comes back as /?login_error=…; show it once, then clean the address bar.
+  const [error, setError] = useState(() => new URLSearchParams(location.search).get("login_error") ?? "")
   const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    if (location.search) history.replaceState(null, "", "/")
+  }, [])
   async function submit(e: React.FormEvent) {
     e.preventDefault()
     setBusy(true)
@@ -67,6 +78,11 @@ function Login({ onDone }: { onDone: () => void }) {
             <Field id="login-user" label="Username" required autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} />
             <Field id="login-pass" label="Password" type="password" required autoComplete="current-password" autoFocus value={password} onChange={(e) => setPassword(e.target.value)} />
             <Button type="submit" disabled={busy}>{busy && <Loader2Icon className="animate-spin" />} Sign in</Button>
+            {github && (
+              <a href="/api/auth/github" className={buttonVariants({ variant: "outline" })}>
+                <GitHubMark /> Sign in with GitHub
+              </a>
+            )}
             {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           </form>
         </CardContent>
@@ -80,7 +96,7 @@ export default function App() {
   const refresh = () => fetch("/api/config").then((r) => r.json()).then(setConfig)
   useEffect(() => void refresh(), [])
   if (!config) return null
-  if (config.adminEnabled && !config.authenticated) return <Login onDone={refresh} />
+  if (config.adminEnabled && !config.authenticated) return <Login onDone={refresh} github={config.githubLogin} />
   return <Exporter config={config} onLogout={() => postJson("/api/logout", {}).then(refresh)} />
 }
 
@@ -95,6 +111,7 @@ function Exporter({ config, onLogout }: { config: Config; onLogout: () => void }
   const [groupName, setGroupName] = useState("grafana-alerts")
   const [format, setFormat] = useState<Format>("rules")
   const [rules, setRules] = useState<GrafanaRule[]>([])
+  const [loaded, setLoaded] = useState(false)
   const [dsTypes, setDsTypes] = useState<Record<string, string>>({})
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(false)
@@ -119,6 +136,7 @@ function Exporter({ config, onLogout }: { config: Config; onLogout: () => void }
       const creds = auth === "token" ? { token } : { username, password }
       const data = await postJson("/api/rules", { url, orgId: orgId || undefined, insecure, ...creds })
       setRules(data.rules)
+      setLoaded(true)
       setDsTypes(data.datasources)
       setSelected(new Set(data.rules.map((r: GrafanaRule) => r.uid)))
       setOutput("")
@@ -225,7 +243,11 @@ function Exporter({ config, onLogout }: { config: Config; onLogout: () => void }
                 )}
               </div>
               {rules.length === 0 ? (
-                <p className="text-sm text-muted-foreground">Load alerts from Grafana to choose which ones to export.</p>
+                <p role="status" className="text-sm text-muted-foreground">
+                  {loaded
+                    ? "Grafana has no Grafana-managed alert rules. Rules from Prometheus or Mimir data sources already are Prometheus rules, so there is nothing to convert."
+                    : "Load alerts from Grafana to choose which ones to export."}
+                </p>
               ) : (
                 <ul className="grid gap-1 rounded-lg border p-2">
                   {converted.map((c, i) => (

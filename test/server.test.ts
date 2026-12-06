@@ -88,7 +88,7 @@ test("API is locked until login; github commit creates then updates", async () =
   assert.match(login.headers.get("set-cookie")!, /HttpOnly; SameSite=Strict/)
 
   const cfg = await (await fetch(base + "/api/config", { headers: { cookie } })).json()
-  assert.deepEqual(cfg, { adminEnabled: true, authenticated: true, github: { repo: "o/r", branch: "main", path: "rules" } })
+  assert.deepEqual(cfg, { adminEnabled: true, githubLogin: false, authenticated: true, github: { repo: "o/r", branch: "main", path: "rules" } })
 
   assert.equal((await post("/api/github/commit", { filename: "../evil.yaml", content: "x" }, cookie)).status, 400)
   const first = await (await post("/api/github/commit", { filename: "a.yaml", content: "groups: []\n" }, cookie)).json()
@@ -101,4 +101,66 @@ test("API is locked until login; github commit creates then updates", async () =
 test("login throttle after 5 failures", async () => {
   for (let i = 0; i < 5; i++) await post("/api/login", { username: "admin", password: "nope" })
   assert.equal((await post("/api/login", { username: "admin", password: "pw" })).status, 429)
+})
+
+test("github login config is validated", () => {
+  const base = { ADMIN_ENABLED: "1", ADMIN_PASSWORD: "p", GITHUB_LOGIN_ENABLED: "1", GITHUB_LOGIN_CLIENT_ID: "id", GITHUB_LOGIN_CLIENT_SECRET: "s" }
+  assert.throws(() => loadConfig({ GITHUB_LOGIN_ENABLED: "1" }), /needs ADMIN_ENABLED/)
+  assert.throws(() => loadConfig({ ...base, PUBLIC_URL: "https://x" }), /ALLOWED_USERS/)
+  assert.throws(() => loadConfig({ ...base, GITHUB_LOGIN_ALLOWED_USERS: "a" }), /PUBLIC_URL/)
+  const c = loadConfig({ ...base, GITHUB_LOGIN_ALLOWED_USERS: " Alice , bob ", PUBLIC_URL: "https://10.0.0.1/" })
+  assert.deepEqual(c.githubLogin!.allowed, ["alice", "bob"])
+  assert.equal(c.githubLogin!.redirectUri, "https://10.0.0.1/api/auth/github/callback")
+})
+
+test("github login: state check, allowlist, session", async () => {
+  // Fake github.com + api.github.com: code "c-alice" belongs to Alice, "c-eve" to eve.
+  const fake = http.createServer(async (req, res) => {
+    res.setHeader("content-type", "application/json")
+    if (req.url === "/login/oauth/access_token") {
+      let raw = ""
+      for await (const c of req) raw += c
+      const b = JSON.parse(raw)
+      if (b.client_secret !== "sec") return res.end('{"error":"bad_client"}')
+      return res.end(JSON.stringify({ access_token: `t-${b.code}` }))
+    }
+    if (req.url === "/user") return res.end(JSON.stringify({ login: req.headers.authorization === "Bearer t-c-alice" ? "Alice" : "eve" }))
+    res.writeHead(404).end("{}")
+  })
+  const fakeUrl = await listen(fake)
+  const srv = createServer(loadConfig({
+    ADMIN_ENABLED: "1", ADMIN_PASSWORD: "pw", GITHUB_LOGIN_ENABLED: "1", GITHUB_LOGIN_CLIENT_ID: "cid", GITHUB_LOGIN_CLIENT_SECRET: "sec",
+    GITHUB_LOGIN_ALLOWED_USERS: "alice", PUBLIC_URL: "https://g2p.test", GITHUB_URL: fakeUrl, GITHUB_API_URL: fakeUrl,
+  }))
+  const url = await listen(srv)
+  try {
+    assert.equal((await (await fetch(url + "/api/config")).json()).githubLogin, true)
+    const start = await fetch(url + "/api/auth/github", { redirect: "manual" })
+    const loc = new URL(start.headers.get("location")!)
+    assert.equal(loc.origin + loc.pathname, fakeUrl + "/login/oauth/authorize")
+    assert.equal(loc.searchParams.get("redirect_uri"), "https://g2p.test/api/auth/github/callback")
+    const state = loc.searchParams.get("state")!
+    const stateCookie = start.headers.get("set-cookie")!.split(";")[0]
+    assert.match(start.headers.get("set-cookie")!, /SameSite=Lax/)
+
+    const cb = (code: string, st: string, cookie = stateCookie) =>
+      fetch(`${url}/api/auth/github/callback?code=${code}&state=${st}`, { redirect: "manual", headers: { cookie } })
+
+    let r = await cb("c-alice", "forged")
+    assert.match(r.headers.get("location")!, /login_error=.*expired/)
+    r = await cb("c-alice", state, "")
+    assert.match(r.headers.get("location")!, /login_error/)
+    r = await cb("c-eve", state)
+    assert.match(decodeURIComponent(r.headers.get("location")!), /eve is not allowed/)
+    assert.doesNotMatch(r.headers.get("set-cookie") ?? "", /g2p_session=\d/)
+
+    r = await cb("c-alice", state)
+    assert.equal(r.headers.get("location"), "/")
+    const session = r.headers.getSetCookie().find((c) => c.startsWith("g2p_session="))!.split(";")[0]
+    const cfg = await (await fetch(url + "/api/config", { headers: { cookie: session } })).json()
+    assert.equal(cfg.authenticated, true)
+  } finally {
+    srv.close()
+    fake.close()
+  }
 })

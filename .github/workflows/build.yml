@@ -23,6 +23,7 @@ jobs:
             "--set admin.enabled=true,admin.password=p" \
             "--set admin.enabled=true,admin.password=p,github.enabled=true,github.repo=o/r,github.token=x,ingress.enabled=true" \
             "--set admin.enabled=true,admin.existingSecret=a,github.enabled=true,github.repo=o/r,github.existingSecret=g,trustProxy=true" \
+            "--set admin.enabled=true,admin.password=p,githubLogin.enabled=true,githubLogin.clientId=c,githubLogin.clientSecret=s,githubLogin.allowedUsers={a},githubLogin.publicUrl=https://x" \
             "--set tls.enabled=true,tls.existingSecret=t,service.type=LoadBalancer,service.port=443,service.externalTrafficPolicy=Local,extraCaConfigMap=ca"; do
             helm template t chart $args | ./kubeconform -strict -summary -
           done

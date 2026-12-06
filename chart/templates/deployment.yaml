@@ -42,12 +42,24 @@ spec:
               valueFrom:
                 secretKeyRef: { name: {{ .Values.admin.existingSecret | default .Release.Name }}, key: admin-password }
             {{- end }}
+            {{- if or .Values.github.enabled .Values.githubLogin.enabled }}
+            - { name: GITHUB_API_URL, value: {{ .Values.github.apiUrl | quote }} }
+            {{- end }}
+            {{- if .Values.githubLogin.enabled }}
+            - { name: GITHUB_LOGIN_ENABLED, value: "true" }
+            - { name: GITHUB_LOGIN_CLIENT_ID, value: {{ .Values.githubLogin.clientId | quote }} }
+            - { name: GITHUB_LOGIN_ALLOWED_USERS, value: {{ join "," .Values.githubLogin.allowedUsers | quote }} }
+            - { name: PUBLIC_URL, value: {{ .Values.githubLogin.publicUrl | quote }} }
+            - { name: GITHUB_URL, value: {{ .Values.githubLogin.githubUrl | quote }} }
+            - name: GITHUB_LOGIN_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.githubLogin.existingSecret | default .Release.Name }}, key: github-client-secret }
+            {{- end }}
             {{- if .Values.github.enabled }}
             - { name: GITHUB_ENABLED, value: "true" }
             - { name: GITHUB_REPO, value: {{ .Values.github.repo | quote }} }
             - { name: GITHUB_BRANCH, value: {{ .Values.github.branch | quote }} }
             - { name: GITHUB_PATH, value: {{ .Values.github.path | quote }} }
-            - { name: GITHUB_API_URL, value: {{ .Values.github.apiUrl | quote }} }
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef: { name: {{ .Values.github.existingSecret | default .Release.Name }}, key: github-token }
