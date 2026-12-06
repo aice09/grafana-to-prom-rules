@@ -33,7 +33,7 @@ export function loadConfig(env = process.env) {
   }
   // Session key derives from the password: stateless across replicas, and a password change logs everyone out.
   const key = admin && createHash("sha256").update(`g2p-session:${admin.username}:${admin.password}`).digest()
-  return { port: Number(env.PORT ?? 8080), admin, github, key }
+  return { port: Number(env.PORT ?? 8080), admin, github, key, trustProxy: on(env.TRUST_PROXY) }
 }
 
 const sha = (s) => createHash("sha256").update(String(s)).digest()
@@ -169,8 +169,14 @@ async function handleCommit(cfg, req, res) {
   }
 }
 
+// Behind an ingress every request comes from the proxy; its appended X-Forwarded-For entry is the real client.
+export function clientIp(cfg, req) {
+  const xff = cfg.trustProxy && String(req.headers["x-forwarded-for"] ?? "").split(",").pop().trim()
+  return xff || req.socket.remoteAddress
+}
+
 async function handleLogin(cfg, req, res) {
-  const ip = req.socket.remoteAddress
+  const ip = clientIp(cfg, req)
   if (throttled(ip)) return send(res, 429, { error: "too many attempts, wait a minute" })
   const { username, password } = await readJson(req)
   if (!checkLogin(cfg, username ?? "", password ?? "")) {

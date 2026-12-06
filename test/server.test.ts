@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import http from "node:http"
 import type { AddressInfo } from "node:net"
 import { after, before, test } from "node:test"
-import { checkLogin, createServer, loadConfig, makeSession, safeFilename, validSession } from "../server.js"
+import { checkLogin, clientIp, createServer, loadConfig, makeSession, safeFilename, validSession } from "../server.js"
 
 const listen = (s: http.Server) => new Promise<string>((r) => s.listen(0, () => r(`http://127.0.0.1:${(s.address() as AddressInfo).port}`)))
 
@@ -25,6 +25,13 @@ test("sessions and login", () => {
   assert.ok(checkLogin(c, "admin", "pw"))
   assert.ok(!checkLogin(c, "admin", "p"))
   assert.ok(safeFilename("node-alerts.yaml") && !safeFilename("../x.yaml") && !safeFilename("a/b.yaml") && !safeFilename("x.sh"))
+})
+
+test("client IP for throttling: socket by default, last X-Forwarded-For only behind a trusted proxy", () => {
+  const req = { headers: { "x-forwarded-for": "6.6.6.6, 10.0.0.9" }, socket: { remoteAddress: "10.1.1.1" } }
+  assert.equal(clientIp(loadConfig({}), req), "10.1.1.1")
+  assert.equal(clientIp(loadConfig({ TRUST_PROXY: "true" }), req), "10.0.0.9")
+  assert.equal(clientIp(loadConfig({ TRUST_PROXY: "true" }), { headers: {}, socket: { remoteAddress: "10.1.1.1" } }), "10.1.1.1")
 })
 
 // Fake GitHub contents API: remembers files, checks the token.

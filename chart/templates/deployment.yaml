@@ -27,6 +27,7 @@ spec:
           ports:
             - { name: http, containerPort: 8080 }
           env:
+            - { name: TRUST_PROXY, value: {{ or .Values.trustProxy .Values.ingress.enabled | quote }} }
             {{- if .Values.admin.enabled }}
             - { name: ADMIN_ENABLED, value: "true" }
             - { name: ADMIN_USERNAME, value: {{ .Values.admin.username | quote }} }

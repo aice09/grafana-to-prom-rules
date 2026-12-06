@@ -6,6 +6,10 @@ imagePullSecrets: []
 
 replicaCount: 1
 
+# Behind a reverse proxy, use X-Forwarded-For as the client IP for the login throttle.
+# Turned on automatically when ingress.enabled; set it for other proxies (Gateway API, Emissary, …).
+trustProxy: false
+
 # Admin account: when enabled, the whole app requires signing in with this account.
 admin:
   enabled: false

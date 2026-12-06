@@ -84,7 +84,7 @@ helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.2
 
 **Push to GitHub** commits the generated YAML directly to the configured branch. It creates the file, or updates it if it already exists. The commit message is `Update <path> from grafana-to-prom-rules`. Argo CD or Flux can then pick the file up. The token never reaches the browser.
 
-Sign-in sessions last 12 hours in an HttpOnly, SameSite=Strict cookie. Changing the admin password signs everyone out. After 5 failed sign-ins, an IP address is blocked for a minute. That limit is counted per pod.
+Sign-in sessions last 12 hours in an HttpOnly, SameSite=Strict cookie. Changing the admin password signs everyone out. After 5 failed sign-ins, the client IP is blocked for a minute. The limit is counted per pod. Behind a reverse proxy, the client IP comes from `X-Forwarded-For`. That is automatic with `ingress.enabled`; set `trustProxy: true` (env `TRUST_PROXY`) for any other proxy. Otherwise every user shares the proxy's address, and failed attempts by anyone can lock out the admin.
 
 ## License
 
