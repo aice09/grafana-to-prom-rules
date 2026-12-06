@@ -1,15 +1,78 @@
 // Serves the built UI from ./dist and proxies one call to Grafana (browsers can't call it directly: CORS).
-// Credentials only pass through in the request body; they are never logged or stored.
+// Optional: an admin login gating the whole API, and (admin only) committing generated YAML to GitHub.
+// Credentials only pass through in request bodies or come from env; they are never logged or stored.
+import { createHash, createHmac, timingSafeEqual } from "node:crypto"
 import { createReadStream, existsSync, statSync } from "node:fs"
 import http from "node:http"
 import https from "node:https"
 import path from "node:path"
 
-const PORT = Number(process.env.PORT ?? 8080)
 const DIST = path.resolve(import.meta.dirname, "dist")
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".png": "image/png" }
-const MAX_BODY = 64 * 1024
+const MAX_BODY = 512 * 1024
 const MAX_UPSTREAM = 32 * 1024 * 1024
+const SESSION_TTL = 12 * 3600 * 1000
+const COOKIE = "g2p_session"
+const on = (v) => ["1", "true", "yes"].includes(String(v ?? "").toLowerCase())
+
+export function loadConfig(env = process.env) {
+  const admin = on(env.ADMIN_ENABLED) ? { username: env.ADMIN_USERNAME || "admin", password: env.ADMIN_PASSWORD ?? "" } : null
+  if (admin && !admin.password) throw new Error("ADMIN_ENABLED needs ADMIN_PASSWORD")
+  let github = null
+  if (on(env.GITHUB_ENABLED)) {
+    if (!admin) throw new Error("GITHUB_ENABLED needs ADMIN_ENABLED")
+    if (!/^[\w.-]+\/[\w.-]+$/.test(env.GITHUB_REPO ?? "")) throw new Error("GITHUB_REPO must be owner/name")
+    if (!env.GITHUB_TOKEN) throw new Error("GITHUB_ENABLED needs GITHUB_TOKEN")
+    github = {
+      repo: env.GITHUB_REPO,
+      branch: env.GITHUB_BRANCH || "main",
+      dir: (env.GITHUB_PATH ?? "rules").replace(/^\/+|\/+$/g, ""),
+      api: (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, ""),
+      token: env.GITHUB_TOKEN,
+    }
+  }
+  // Session key derives from the password: stateless across replicas, and a password change logs everyone out.
+  const key = admin && createHash("sha256").update(`g2p-session:${admin.username}:${admin.password}`).digest()
+  return { port: Number(env.PORT ?? 8080), admin, github, key }
+}
+
+const sha = (s) => createHash("sha256").update(String(s)).digest()
+const sign = (key, exp) => createHmac("sha256", key).update(String(exp)).digest("base64url")
+
+export function makeSession(cfg, now = Date.now()) {
+  const exp = now + SESSION_TTL
+  return `${exp}.${sign(cfg.key, exp)}`
+}
+
+export function validSession(cfg, token, now = Date.now()) {
+  const [exp, mac] = String(token ?? "").split(".")
+  if (!exp || !mac || Number(exp) < now) return false
+  const want = Buffer.from(sign(cfg.key, exp))
+  const got = Buffer.from(mac)
+  return got.length === want.length && timingSafeEqual(got, want)
+}
+
+export function checkLogin(cfg, username, password) {
+  // Compare digests so length differences don't leak through timing.
+  const userOk = timingSafeEqual(sha(username), sha(cfg.admin.username))
+  const passOk = timingSafeEqual(sha(password), sha(cfg.admin.password))
+  return userOk && passOk
+}
+
+export function safeFilename(name) {
+  return /^[A-Za-z0-9][\w.-]{0,100}\.ya?ml$/.test(String(name ?? ""))
+}
+
+// shortcut: in-memory, per-process login throttle; with many replicas each counts separately.
+const failures = new Map()
+function throttled(ip, now = Date.now()) {
+  const f = failures.get(ip)
+  return f && f.count >= 5 && now - f.last < 60_000
+}
+function recordFailure(ip) {
+  const f = failures.get(ip) ?? { count: 0, last: 0 }
+  failures.set(ip, { count: f.count + 1, last: Date.now() })
+}
 
 function grafanaGet(base, apiPath, { token, username, password, orgId, insecure }) {
   const url = new URL(base.pathname.replace(/\/+$/, "") + apiPath, base)
@@ -38,15 +101,19 @@ function grafanaGet(base, apiPath, { token, username, password, orgId, insecure 
   })
 }
 
-async function handleRules(req, res) {
+async function readJson(req) {
   let raw = ""
   for await (const c of req) {
     raw += c
-    if (raw.length > MAX_BODY) return send(res, 413, { error: "request too large" })
+    if (raw.length > MAX_BODY) throw Object.assign(new Error("request too large"), { status: 413 })
   }
-  let body, base
+  try { return JSON.parse(raw) } catch { throw Object.assign(new Error("invalid JSON"), { status: 400 }) }
+}
+
+async function handleRules(req, res) {
+  const body = await readJson(req)
+  let base
   try {
-    body = JSON.parse(raw)
     base = new URL(body.url)
     if (!["http:", "https:"].includes(base.protocol)) throw new Error()
   } catch {
@@ -65,6 +132,64 @@ async function handleRules(req, res) {
   }
 }
 
+async function handleCommit(cfg, req, res) {
+  const { filename, content, message } = await readJson(req)
+  if (!safeFilename(filename)) return send(res, 400, { error: "filename must look like name.yaml" })
+  if (typeof content !== "string" || !content.trim()) return send(res, 400, { error: "nothing to commit" })
+  const gh = cfg.github
+  const file = [gh.dir, filename].filter(Boolean).join("/")
+  const url = `${gh.api}/repos/${gh.repo}/contents/${file.split("/").map(encodeURIComponent).join("/")}`
+  const headers = {
+    Authorization: `Bearer ${gh.token}`,
+    Accept: "application/vnd.github+json",
+    "User-Agent": "grafana-to-prom-rules",
+    "X-GitHub-Api-Version": "2022-11-28",
+  }
+  try {
+    // Updating an existing file needs its blob sha.
+    const cur = await fetch(`${url}?ref=${encodeURIComponent(gh.branch)}`, { headers, signal: AbortSignal.timeout(15000) })
+    if (cur.status !== 200 && cur.status !== 404) throw new Error(`GitHub returned ${cur.status} reading ${file}`)
+    const sha = cur.status === 200 ? (await cur.json()).sha : undefined
+    const put = await fetch(url, {
+      method: "PUT",
+      headers: { ...headers, "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({
+        message: String(message || `Update ${file} from grafana-to-prom-rules`).slice(0, 500),
+        content: Buffer.from(content).toString("base64"),
+        branch: gh.branch,
+        sha,
+      }),
+    })
+    const out = await put.json().catch(() => ({}))
+    if (!put.ok) throw new Error(`GitHub returned ${put.status}: ${out.message ?? ""}`)
+    send(res, 200, { path: file, url: out.content?.html_url, commit: out.commit?.html_url, created: !sha })
+  } catch (e) {
+    send(res, 502, { error: e.message })
+  }
+}
+
+async function handleLogin(cfg, req, res) {
+  const ip = req.socket.remoteAddress
+  if (throttled(ip)) return send(res, 429, { error: "too many attempts, wait a minute" })
+  const { username, password } = await readJson(req)
+  if (!checkLogin(cfg, username ?? "", password ?? "")) {
+    recordFailure(ip)
+    return send(res, 401, { error: "wrong username or password" })
+  }
+  failures.delete(ip)
+  const secure = req.headers["x-forwarded-proto"] === "https" || req.socket.encrypted ? "; Secure" : ""
+  res.setHeader("Set-Cookie", `${COOKIE}=${makeSession(cfg)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL / 1000}${secure}`)
+  send(res, 200, { ok: true })
+}
+
+function cookie(req, name) {
+  for (const part of (req.headers.cookie ?? "").split(";")) {
+    const [k, ...v] = part.trim().split("=")
+    if (k === name) return v.join("=")
+  }
+}
+
 function send(res, status, obj) {
   res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(obj))
 }
@@ -80,11 +205,42 @@ function serveStatic(req, res) {
   createReadStream(file).pipe(res)
 }
 
-http
-  .createServer((req, res) => {
-    if (req.url === "/healthz") return res.end("ok")
-    if (req.url === "/api/rules" && req.method === "POST") return void handleRules(req, res)
-    if (req.method === "GET") return serveStatic(req, res)
-    send(res, 405, { error: "method not allowed" })
+export function createServer(cfg) {
+  return http.createServer(async (req, res) => {
+    try {
+      const route = `${req.method} ${req.url}`
+      if (req.url === "/healthz") return res.end("ok")
+      if (!req.url.startsWith("/api/")) return req.method === "GET" ? serveStatic(req, res) : send(res, 405, { error: "method not allowed" })
+
+      const authed = !cfg.admin || validSession(cfg, cookie(req, COOKIE))
+      if (route === "GET /api/config")
+        return send(res, 200, {
+          adminEnabled: !!cfg.admin,
+          authenticated: authed,
+          github: cfg.github && authed ? { repo: cfg.github.repo, branch: cfg.github.branch, path: cfg.github.dir } : null,
+        })
+      if (route === "POST /api/login" && cfg.admin) return await handleLogin(cfg, req, res)
+      if (route === "POST /api/logout") {
+        res.setHeader("Set-Cookie", `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`)
+        return send(res, 200, { ok: true })
+      }
+      if (!authed) return send(res, 401, { error: "login required" })
+      // Cookie auth + JSON-only bodies: browsers can't send application/json cross-site without CORS preflight.
+      if (req.method === "POST" && !String(req.headers["content-type"]).startsWith("application/json"))
+        return send(res, 415, { error: "JSON body required" })
+      if (route === "POST /api/rules") return await handleRules(req, res)
+      if (route === "POST /api/github/commit" && cfg.github) return await handleCommit(cfg, req, res)
+      send(res, 404, { error: "not found" })
+    } catch (e) {
+      send(res, e.status ?? 500, { error: e.status ? e.message : "internal error" })
+    }
   })
-  .listen(PORT, () => console.log(`listening on :${PORT}`))
+}
+
+if (import.meta.main) {
+  let cfg
+  try { cfg = loadConfig() } catch (e) { console.error(`config error: ${e.message}`); process.exit(1) }
+  createServer(cfg).listen(cfg.port, () =>
+    console.log(`listening on :${cfg.port} (admin ${cfg.admin ? "on" : "off"}, github ${cfg.github ? `on: ${cfg.github.repo}` : "off"})`),
+  )
+}

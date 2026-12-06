@@ -49,14 +49,42 @@ CI publishes images to `ghcr.io/aice09/grafana-to-prom-rules`, tagged `latest`, 
 ## Helm
 
 ```sh
-helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.1.0
+helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.2.0
 # or from a checkout:
 helm install g2p ./chart --set ingress.enabled=true --set ingress.host=g2p.example.com
 ```
 
 See [chart/values.yaml](chart/values.yaml) for the image, service, ingress and resources settings.
 
-> The server sends requests to whatever Grafana URL a user enters. Don't expose it publicly without authentication in front of it (for example an ingress auth annotation, or an internal-only ingress).
+> The server sends requests to whatever Grafana URL a user enters. Turn on the admin account (below), or put authentication in front of it, before exposing it beyond a trusted network.
+
+## Admin account and GitHub integration
+
+Both are off by default and set only at install time. Nothing is configured inside the app, and there are no other users.
+
+| Helm value | Env var | |
+|---|---|---|
+| `admin.enabled` | `ADMIN_ENABLED` | Require signing in before anything else works |
+| `admin.username` | `ADMIN_USERNAME` | Default `admin` |
+| `admin.password` / `admin.existingSecret` | `ADMIN_PASSWORD` | Required with the admin account. An existing Secret needs the key `admin-password` |
+| `github.enabled` | `GITHUB_ENABLED` | Adds a **Push to GitHub** button. Requires the admin account |
+| `github.repo` | `GITHUB_REPO` | `owner/name` |
+| `github.branch` | `GITHUB_BRANCH` | Default `main` |
+| `github.path` | `GITHUB_PATH` | Directory in the repo, default `rules`. The file is named after the rule group, e.g. `rules/node-alerts.yaml` |
+| `github.apiUrl` | `GITHUB_API_URL` | Default `https://api.github.com`. Change it for GitHub Enterprise Server |
+| `github.token` / `github.existingSecret` | `GITHUB_TOKEN` | Fine-grained token with **Contents: read and write** on that repo only. An existing Secret needs the key `github-token` |
+
+```sh
+kubectl create secret generic g2p-admin --from-literal=admin-password='…'
+kubectl create secret generic g2p-github --from-literal=github-token='…'
+helm install g2p oci://ghcr.io/aice09/charts/grafana-to-prom-rules --version 0.2.0 \
+  --set admin.enabled=true,admin.existingSecret=g2p-admin \
+  --set github.enabled=true,github.repo=my-org/monitoring,github.path=prometheus/rules,github.existingSecret=g2p-github
+```
+
+**Push to GitHub** commits the generated YAML directly to the configured branch. It creates the file, or updates it if it already exists. The commit message is `Update <path> from grafana-to-prom-rules`. Argo CD or Flux can then pick the file up. The token never reaches the browser.
+
+Sign-in sessions last 12 hours in an HttpOnly, SameSite=Strict cookie. Changing the admin password signs everyone out. After 5 failed sign-ins, an IP address is blocked for a minute. That limit is counted per pod.
 
 ## License
 

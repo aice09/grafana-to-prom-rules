@@ -6,6 +6,23 @@ imagePullSecrets: []
 
 replicaCount: 1
 
+# Admin account: when enabled, the whole app requires signing in with this account.
+admin:
+  enabled: false
+  username: admin
+  password: ""           # required when enabled, unless existingSecret is set
+  existingSecret: ""     # Secret with key "admin-password" (keeps the password out of values)
+
+# Commit generated YAML to a GitHub repo ("Push to GitHub" button). Requires admin.enabled.
+github:
+  enabled: false
+  repo: ""               # owner/name
+  branch: main
+  path: rules            # directory in the repo; files are named after the rule group
+  apiUrl: https://api.github.com   # change for GitHub Enterprise Server
+  token: ""              # fine-grained token with Contents: read & write on the repo
+  existingSecret: ""     # Secret with key "github-token"
+
 service:
   type: ClusterIP
   port: 80

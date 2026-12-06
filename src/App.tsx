@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react"
-import { CheckIcon, ClipboardIcon, DownloadIcon, FileCodeIcon, Loader2Icon, PlugIcon } from "lucide-react"
+import { useEffect, useMemo, useState } from "react"
+import { CheckIcon, ClipboardIcon, DownloadIcon, FileCodeIcon, GitBranchIcon, Loader2Icon, LogOutIcon, PlugIcon } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -28,7 +28,63 @@ function Field({ id, label, ...props }: { id: string; label: string } & React.Co
   )
 }
 
+type Config = { adminEnabled: boolean; authenticated: boolean; github: { repo: string; branch: string; path: string } | null }
+
+async function postJson(url: string, body: unknown) {
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error ?? res.statusText)
+  return data
+}
+
+function Login({ onDone }: { onDone: () => void }) {
+  const [username, setUsername] = useState("admin")
+  const [password, setPassword] = useState("")
+  const [error, setError] = useState("")
+  const [busy, setBusy] = useState(false)
+  async function submit(e: React.FormEvent) {
+    e.preventDefault()
+    setBusy(true)
+    setError("")
+    try {
+      await postJson("/api/login", { username, password })
+      onDone()
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="grid h-svh place-items-center bg-muted/40 p-4">
+      <Card className="w-full max-w-sm">
+        <CardHeader>
+          <CardTitle>Grafana alerts → Prometheus rules</CardTitle>
+          <CardDescription>Sign in with the admin account.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={submit} className="grid gap-4">
+            <Field id="login-user" label="Username" required autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} />
+            <Field id="login-pass" label="Password" type="password" required autoComplete="current-password" autoFocus value={password} onChange={(e) => setPassword(e.target.value)} />
+            <Button type="submit" disabled={busy}>{busy && <Loader2Icon className="animate-spin" />} Sign in</Button>
+            {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+          </form>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}
+
 export default function App() {
+  const [config, setConfig] = useState<Config | null>(null)
+  const refresh = () => fetch("/api/config").then((r) => r.json()).then(setConfig)
+  useEffect(() => void refresh(), [])
+  if (!config) return null
+  if (config.adminEnabled && !config.authenticated) return <Login onDone={refresh} />
+  return <Exporter config={config} onLogout={() => postJson("/api/logout", {}).then(refresh)} />
+}
+
+function Exporter({ config, onLogout }: { config: Config; onLogout: () => void }) {
   const [url, setUrl] = useState("")
   const [auth, setAuth] = useState<"token" | "basic">("token")
   const [token, setToken] = useState("")
@@ -45,6 +101,8 @@ export default function App() {
   const [error, setError] = useState("")
   const [output, setOutput] = useState("")
   const [copied, setCopied] = useState(false)
+  const [pushing, setPushing] = useState(false)
+  const [pushResult, setPushResult] = useState<{ ok: boolean; text: string; href?: string } | null>(null)
 
   const converted = useMemo(() => rules.map((r) => convertRule(r, dsTypes)), [rules, dsTypes])
   const preview = useMemo(
@@ -59,13 +117,7 @@ export default function App() {
     setError("")
     try {
       const creds = auth === "token" ? { token } : { username, password }
-      const res = await fetch("/api/rules", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, orgId: orgId || undefined, insecure, ...creds }),
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error ?? res.statusText)
+      const data = await postJson("/api/rules", { url, orgId: orgId || undefined, insecure, ...creds })
       setRules(data.rules)
       setDsTypes(data.datasources)
       setSelected(new Set(data.rules.map((r: GrafanaRule) => r.uid)))
@@ -85,12 +137,27 @@ export default function App() {
       return n
     })
 
+  const filename = `${groupName.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "rules"}.yaml`
+
   function download() {
     const a = document.createElement("a")
     a.href = URL.createObjectURL(new Blob([output], { type: "application/yaml" }))
-    a.download = `${groupName.toLowerCase().replace(/[^a-z0-9-]+/g, "-") || "rules"}.yaml`
+    a.download = filename
     a.click()
     URL.revokeObjectURL(a.href)
+  }
+
+  async function push() {
+    setPushing(true)
+    setPushResult(null)
+    try {
+      const r = await postJson("/api/github/commit", { filename, content: output })
+      setPushResult({ ok: true, text: `${r.created ? "Created" : "Updated"} ${r.path}`, href: r.commit ?? r.url })
+    } catch (err) {
+      setPushResult({ ok: false, text: (err as Error).message })
+    } finally {
+      setPushing(false)
+    }
   }
 
   async function copy() {
@@ -104,6 +171,11 @@ export default function App() {
       <header className="flex items-center gap-2 border-b bg-background px-6 py-3">
         <FileCodeIcon className="size-5" />
         <h1 className="font-semibold">Grafana alerts → Prometheus rules</h1>
+        {config.adminEnabled && (
+          <Button variant="ghost" size="sm" className="ml-auto" onClick={onLogout}>
+            <LogOutIcon /> Sign out
+          </Button>
+        )}
       </header>
 
       <main className="grid min-h-0 flex-1 gap-4 p-4 lg:grid-cols-2">
@@ -211,6 +283,16 @@ export default function App() {
         <Button variant="outline" onClick={download} disabled={!output}>
           <DownloadIcon /> Download YAML
         </Button>
+        {config.github && (
+          <Button variant="outline" onClick={push} disabled={!output || stale || pushing} title={`Commit ${filename} to ${config.github.repo}@${config.github.branch}/${config.github.path}`}>
+            {pushing ? <Loader2Icon className="animate-spin" /> : <GitBranchIcon />} Push to GitHub
+          </Button>
+        )}
+        {pushResult && (
+          <span role="status" className={`text-sm ${pushResult.ok ? "text-muted-foreground" : "text-destructive"}`}>
+            {pushResult.href ? <a className="underline" href={pushResult.href} target="_blank" rel="noreferrer">{pushResult.text}</a> : pushResult.text}
+          </span>
+        )}
         <Button variant="outline" className="ml-auto" onClick={copy} disabled={!output}>
           {copied ? <CheckIcon /> : <ClipboardIcon />} {copied ? "Copied" : "Copy to clipboard"}
         </Button>

@@ -10,6 +10,8 @@ spec:
   template:
     metadata:
       labels: {{- include "g2p.labels" . | nindent 8 }}
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets: {{- toYaml . | nindent 8 }}
@@ -24,6 +26,24 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - { name: http, containerPort: 8080 }
+          env:
+            {{- if .Values.admin.enabled }}
+            - { name: ADMIN_ENABLED, value: "true" }
+            - { name: ADMIN_USERNAME, value: {{ .Values.admin.username | quote }} }
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.admin.existingSecret | default .Release.Name }}, key: admin-password }
+            {{- end }}
+            {{- if .Values.github.enabled }}
+            - { name: GITHUB_ENABLED, value: "true" }
+            - { name: GITHUB_REPO, value: {{ .Values.github.repo | quote }} }
+            - { name: GITHUB_BRANCH, value: {{ .Values.github.branch | quote }} }
+            - { name: GITHUB_PATH, value: {{ .Values.github.path | quote }} }
+            - { name: GITHUB_API_URL, value: {{ .Values.github.apiUrl | quote }} }
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.github.existingSecret | default .Release.Name }}, key: github-token }
+            {{- end }}
           readinessProbe:
             httpGet: { path: /healthz, port: http }
           livenessProbe:
