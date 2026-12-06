@@ -8,7 +8,7 @@ A small web tool that exports **Grafana-managed alert rules** as **Prometheus al
 2. Click **Load alerts** and pick the alerts to export. Fill in the rule group name.
 3. Click **Generate YAML**, then **Download YAML** or **Copy to clipboard**.
 
-Credentials go only to this app's server, which forwards them to Grafana (the browser can't call Grafana directly because of CORS). The server never logs or stores them. The service account needs permission to read alert rules (for example the Viewer role with alerting read access). Read access to datasources is optional; it lets the tool tell PromQL queries from other query types.
+Credentials go only to this app's server, which forwards them to Grafana (the browser can't call Grafana directly because of CORS). The server never logs or stores them. The service account needs to read the alerting provisioning API: in open-source Grafana that means the **Admin** role (in Grafana Enterprise or Cloud, the "Alerting provisioning reader" role is enough). Give the token a short expiry. Read access to datasources is optional; it lets the tool tell PromQL queries from other query types.
 
 ## How rules are converted
 
